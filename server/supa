@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""supa - run several Supabase instances on this server.
+
+  supa create NAME    create an instance (unique keys) and start it
+  supa start NAME     start a stopped instance
+  supa stop NAME      stop the instance (data kept, RAM freed)
+  supa restart NAME   recreate containers (after a .env change)
+  supa list           list instances, state, ports, and RAM
+  supa info NAME      show URLs, keys, and passwords
+  supa logs NAME [SERVICE]
+  supa delete NAME    delete the instance AND its data (asks for confirmation)
+
+Option: --force (create/start) skips the available-RAM check.
+"""
+import json, os, re, shutil, socket, subprocess, sys
+from pathlib import Path
+
+ROOT = Path("/opt/supabase")
+TEMPLATE = ROOT / "src/docker"
+INSTANCES = ROOT / "instances"
+MIN_FREE_MB = 1300  # one instance uses about 1 GB; leave room for the rest of the server
+
+# Ports are published on 127.0.0.1 only: Docker bypasses ufw.
+# oom_score_adj: if RAM runs out, the kernel kills Supabase before other apps.
+LIMITS = {"db": 512, "studio": 384, "api-gw": 128, "auth": 128, "rest": 128,
+          "realtime": 512, "storage": 256, "imgproxy": 128, "meta": 192, "functions": 256}
+
+
+def die(msg):
+    sys.exit(f"Error: {msg}")
+
+
+def override():
+    out = ["services:"]
+    for svc, mb in LIMITS.items():
+        out += [f"  {svc}:", "    container_name: !reset null",
+                f"    mem_limit: {mb}m", "    oom_score_adj: 800"]
+        if svc == "api-gw":
+            out += ["    ports: !override", '      - "127.0.0.1:${SUPA_API_PORT}:8000"']
+        if svc == "db":
+            out += ["    ports:", '      - "127.0.0.1:${SUPA_DB_PORT}:5432"']
+    # Pooler disabled: direct Postgres connection, lighter.
+    out += ["  supavisor:", "    container_name: !reset null", "    ports: !reset []",
+            '    profiles: ["pooler"]']
+    return "\n".join(out) + "\n"
+
+
+def path(name, must_exist=True):
+    if not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", name):
+        die("invalid name (lowercase letters, digits, and hyphens, starting with a letter)")
+    p = INSTANCES / name
+    if must_exist and not (p / ".env").exists():
+        die(f"instance \"{name}\" was not found (see: supa list)")
+    return p
+
+
+def env(p):
+    pairs = (l.split("=", 1) for l in (p / ".env").read_text().splitlines()
+             if "=" in l and not l.lstrip().startswith("#"))
+    return {k: v for k, v in pairs}
+
+
+def set_env(p, values):
+    f = p / ".env"
+    text = f.read_text()
+    for k, v in values.items():
+        text, n = re.subn(rf"(?m)^{k}=.*$", lambda _: f"{k}={v}", text)
+        if not n:
+            text += f"\n{k}={v}\n"
+    f.write_text(text)
+
+
+def compose(name, *args, **kw):
+    cmd = ["docker", "compose", "-p", f"supa-{name}", "--project-directory", str(INSTANCES / name),
+           "-f", str(INSTANCES / name / "docker-compose.yml"),
+           "-f", str(INSTANCES / name / "docker-compose.supa.yml"), *args]
+    return subprocess.run(cmd, **kw)
+
+
+def names():
+    return sorted(d.name for d in INSTANCES.iterdir() if (d / ".env").exists())
+
+
+def free_port(base, key):
+    used = {env(INSTANCES / n).get(key) for n in names()}
+    for port in range(base, base + 100):
+        if str(port) in used:
+            continue
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                continue
+    die("no free port")
+
+
+def check_ram(force):
+    mem = dict(l.split(":", 1) for l in Path("/proc/meminfo").read_text().splitlines())
+    mb = sum(int(mem[k].split()[0]) for k in ("MemAvailable", "SwapFree")) // 1024
+    if mb < MIN_FREE_MB and not force:
+        die(f"{mb} MB available, minimum {MIN_FREE_MB} MB. Stop an instance "
+            "(supa stop NAME), add RAM or swap, or use --force.")
+
+
+def up(name):
+    if compose(name, "up", "-d", "--wait", "--wait-timeout", "300").returncode:
+        die(f"start incomplete, see: supa logs {name}")
+
+
+def create(name, force):
+    p = path(name, False)
+    if p.exists():
+        die(f"{p} already exists")
+    check_ram(force)
+    api, db = free_port(8100, "SUPA_API_PORT"), free_port(5500, "SUPA_DB_PORT")
+    shutil.copytree(TEMPLATE, p)
+    os.chmod(p, 0o700)
+    shutil.copy(p / ".env.example", p / ".env")
+    subprocess.run(["sh", "utils/generate-keys.sh", "--update-env"], cwd=p, check=True,
+                   stdout=subprocess.DEVNULL)
+    (p / ".env.old").unlink(missing_ok=True)
+    url = f"http://localhost:{api}"
+    set_env(p, {"SUPA_API_PORT": api, "SUPA_DB_PORT": db, "SUPABASE_PUBLIC_URL": url,
+                "API_EXTERNAL_URL": f"{url}/auth/v1", "STUDIO_DEFAULT_PROJECT": name,
+                "STUDIO_DEFAULT_ORGANIZATION": "VPS", "OPENAI_API_KEY": "",
+                "POOLER_TENANT_ID": name})
+    os.chmod(p / ".env", 0o600)
+    (p / "docker-compose.supa.yml").write_text(override())
+    up(name)
+    print(f"\nInstance \"{name}\" is ready. Access and keys: supa info {name}")
+
+
+def info(name):
+    e = env(path(name))
+    api, db = e["SUPA_API_PORT"], e["SUPA_DB_PORT"]
+    print(f"""Instance            {name}
+API and Studio URL  {e['SUPABASE_PUBLIC_URL']}
+Studio login        {e['DASHBOARD_USERNAME']} / {e['DASHBOARD_PASSWORD']}
+ANON_KEY            {e['ANON_KEY']}
+SERVICE_ROLE_KEY    {e['SERVICE_ROLE_KEY']}
+Postgres            postgresql://postgres:{e['POSTGRES_PASSWORD']}@localhost:{db}/postgres
+Directory           {INSTANCES / name}
+
+Tunnel from your computer:
+  ssh -N -L {api}:localhost:{api} -L {db}:localhost:{db} root@YOUR_SERVER""")
+
+
+def size_mb(text):
+    m = re.match(r"([\d.]+)([KMG])iB", text)
+    return float(m[1]) * {"K": 1 / 1024, "M": 1, "G": 1024}[m[2]] if m else 0
+
+
+def listing():
+    r = subprocess.run(["docker", "stats", "--no-stream", "--format", "{{json .}}"],
+                       capture_output=True, text=True)
+    rows = [json.loads(l) for l in r.stdout.splitlines()]
+    print(f"{'NAME':<20}{'STATE':<16}{'API':<7}{'DB':<7}RAM")
+    for n in names():
+        q = compose(n, "ps", "--format", "{{.Name}}", capture_output=True, text=True)
+        running = set(q.stdout.split())
+        mb = sum(size_mb(x["MemUsage"]) for x in rows if x["Name"] in running)
+        e = env(INSTANCES / n)
+        state = f"running ({len(running)}/{len(LIMITS)})" if running else "stopped"
+        print(f"{n:<20}{state:<16}{e['SUPA_API_PORT']:<7}{e['SUPA_DB_PORT']:<7}{mb:.0f} MB")
+
+
+def delete(name):
+    p = path(name)
+    if input(f"PERMANENT deletion of \"{name}\" and its data. Type the name again: ") != name:
+        die("cancelled")
+    if compose(name, "down", "-v").returncode:
+        die("could not stop, nothing was removed from disk")
+    shutil.rmtree(p)
+    print("Deleted.")
+
+
+def main():
+    if os.geteuid():
+        die("must run as root")
+    force = "--force" in sys.argv
+    a = [x for x in sys.argv[1:] if x != "--force"]
+    if a == ["list"]:
+        return listing()
+    if len(a) < 2 or (len(a) > 2 and a[0] != "logs"):
+        sys.exit(__doc__)
+    cmd, name = a[:2]
+    if cmd == "create":
+        create(name, force)
+    elif cmd == "start":
+        path(name); check_ram(force); up(name)
+    elif cmd == "stop":
+        path(name); sys.exit(compose(name, "stop").returncode)
+    elif cmd == "restart":
+        path(name); compose(name, "stop", check=True); up(name)
+    elif cmd == "info":
+        info(name)
+    elif cmd == "logs":
+        path(name); compose(name, "logs", "--tail", "200", *a[2:])
+    elif cmd == "delete":
+        delete(name)
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()
